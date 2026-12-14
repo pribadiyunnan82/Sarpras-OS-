@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, User } from 'firebase/auth';
 import {
   collection,
@@ -7,11 +7,9 @@ import {
   getDoc,
   getDocs,
   limit,
-  orderBy,
   query,
   serverTimestamp,
   setDoc,
-  Timestamp,
   updateDoc,
   where,
   writeBatch,
@@ -128,6 +126,7 @@ interface SarprasContextValue {
   notifications: NotificationItem[];
   signInWithGoogle: () => Promise<void>;
   enterLocalMode: () => void;
+  clearSyncError: () => void;
   logout: () => Promise<void>;
   refreshCloudData: () => Promise<void>;
   seedDemoData: () => Promise<void>;
@@ -183,6 +182,7 @@ export const SarprasProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [loans, setLoans] = useState<Loan[]>([]);
   const [maintenance, setMaintenance] = useState<Maintenance[]>([]);
   const [activities, setActivities] = useState<ActivityLog[]>([]);
+  const inFlightLoadRef = useRef<{ uid: string; promise: Promise<void> } | null>(null);
 
   const applySnapshot = useCallback((snap: LocalWorkspaceSnapshot) => {
     setSettings(snap.settings);
@@ -193,94 +193,96 @@ export const SarprasProvider: React.FC<{ children: React.ReactNode }> = ({ child
     setActivities(snap.activities);
   }, []);
 
-  const loadCloudWorkspace = useCallback(
-    async (currentUser: User) => {
+  const loadCloudWorkspace = useCallback(async (currentUser: User) => {
+    const uid = currentUser.uid;
+    if (inFlightLoadRef.current && inFlightLoadRef.current.uid === uid) {
+      return inFlightLoadRef.current.promise;
+    }
+
+    const run = (async () => {
       setLoadingData(true);
       setSyncError(null);
-      const uid = currentUser.uid;
       const wsPath = `workspaces/${uid}`;
+      const wsRef = doc(db, 'workspaces', uid);
 
+      let wsSnap;
       try {
-        const wsRef = doc(db, 'workspaces', uid);
-        const wsSnap = await getDoc(wsRef);
+        wsSnap = await getDoc(wsRef);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSyncError(msg);
+        handleFirestoreError(err, OperationType.GET, wsPath);
+      }
 
-        if (!wsSnap.exists()) {
-          const initialSettings: InstitutionSettings = {
-            ...DEFAULT_INSTITUTION_SETTINGS,
-            institutionEmail: currentUser.email || DEFAULT_INSTITUTION_SETTINGS.institutionEmail,
-            sarprasCoordinator:
-              currentUser.displayName || DEFAULT_INSTITUTION_SETTINGS.sarprasCoordinator,
-            seededDemo: false,
-          };
+      if (!wsSnap.exists()) {
+        const initialSettings: InstitutionSettings = {
+          ...DEFAULT_INSTITUTION_SETTINGS,
+          institutionEmail: (currentUser.email || DEFAULT_INSTITUTION_SETTINGS.institutionEmail).slice(0, 100),
+          sarprasCoordinator: (
+            currentUser.displayName || DEFAULT_INSTITUTION_SETTINGS.sarprasCoordinator
+          ).slice(0, 100),
+          seededDemo: false,
+        };
+        try {
           await setDoc(wsRef, {
             ownerId: uid,
             ...initialSettings,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
-          setSettings(initialSettings);
-          setRooms([]);
-          setAssets([]);
-          setLoans([]);
-          setMaintenance([]);
-          setActivities([]);
-          setLoadingData(false);
-          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setSyncError(msg);
+          handleFirestoreError(err, OperationType.CREATE, wsPath);
         }
+        setSettings(initialSettings);
+        setRooms([]);
+        setAssets([]);
+        setLoans([]);
+        setMaintenance([]);
+        setActivities([]);
+        return;
+      }
 
-        const wsData = wsSnap.data();
-        setSettings({
-          institutionName: String(wsData.institutionName || DEFAULT_INSTITUTION_SETTINGS.institutionName),
-          institutionAddress: String(wsData.institutionAddress || ''),
-          institutionPhone: String(wsData.institutionPhone || ''),
-          institutionEmail: String(wsData.institutionEmail || ''),
-          headmasterName: String(wsData.headmasterName || ''),
-          headmasterNip: String(wsData.headmasterNip || ''),
-          sarprasCoordinator: String(wsData.sarprasCoordinator || ''),
-          academicYear: String(wsData.academicYear || DEFAULT_INSTITUTION_SETTINGS.academicYear),
-          logoPreset: (wsData.logoPreset as InstitutionSettings['logoPreset']) || 'shield',
-          logoUrl: String(wsData.logoUrl || ''),
-          seededDemo: Boolean(wsData.seededDemo),
-        });
+      const wsData = wsSnap.data();
+      setSettings({
+        institutionName: String(wsData.institutionName || DEFAULT_INSTITUTION_SETTINGS.institutionName),
+        institutionAddress: String(wsData.institutionAddress || ''),
+        institutionPhone: String(wsData.institutionPhone || ''),
+        institutionEmail: String(wsData.institutionEmail || ''),
+        headmasterName: String(wsData.headmasterName || ''),
+        headmasterNip: String(wsData.headmasterNip || ''),
+        sarprasCoordinator: String(wsData.sarprasCoordinator || ''),
+        academicYear: String(wsData.academicYear || DEFAULT_INSTITUTION_SETTINGS.academicYear),
+        logoPreset: (wsData.logoPreset as InstitutionSettings['logoPreset']) || 'shield',
+        logoUrl: String(wsData.logoUrl || ''),
+        seededDemo: Boolean(wsData.seededDemo),
+      });
 
-        const [roomsSnap, assetsSnap, loansSnap, maintSnap, actSnap] = await Promise.all([
-          getDocs(
+      const listSubcollection = async (sub: string) => {
+        const subPath = `${wsPath}/${sub}`;
+        try {
+          return await getDocs(
             query(
-              collection(db, `${wsPath}/rooms`),
+              collection(db, subPath),
               where('ownerId', '==', uid),
               limit(200)
             )
-          ),
-          getDocs(
-            query(
-              collection(db, `${wsPath}/assets`),
-              where('ownerId', '==', uid),
-              limit(200)
-            )
-          ),
-          getDocs(
-            query(
-              collection(db, `${wsPath}/loans`),
-              where('ownerId', '==', uid),
-              limit(200)
-            )
-          ),
-          getDocs(
-            query(
-              collection(db, `${wsPath}/maintenance`),
-              where('ownerId', '==', uid),
-              limit(200)
-            )
-          ),
-          getDocs(
-            query(
-              collection(db, `${wsPath}/activities`),
-              where('ownerId', '==', uid),
-              orderBy('createdAt', 'desc'),
-              limit(25)
-            )
-          ),
-        ]);
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setSyncError(msg);
+          handleFirestoreError(err, OperationType.LIST, subPath);
+        }
+      };
+
+      const [roomsSnap, assetsSnap, loansSnap, maintSnap, actSnap] = await Promise.all([
+        listSubcollection('rooms'),
+        listSubcollection('assets'),
+        listSubcollection('loans'),
+        listSubcollection('maintenance'),
+        listSubcollection('activities'),
+      ]);
 
         setRooms(
           roomsSnap.docs.map((d) => ({
@@ -358,8 +360,16 @@ export const SarprasProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }))
         );
 
+        const sortedActs = [...actSnap.docs]
+          .sort((a, b) => {
+            const ta = a.data().createdAt?.toMillis?.() ?? 0;
+            const tb = b.data().createdAt?.toMillis?.() ?? 0;
+            return tb - ta;
+          })
+          .slice(0, 25);
+
         setActivities(
-          actSnap.docs.map((d) => ({
+          sortedActs.map((d) => ({
             id: d.id,
             module: d.data().module as ActivityLog['module'],
             action: String(d.data().action || ''),
@@ -368,16 +378,18 @@ export const SarprasProvider: React.FC<{ children: React.ReactNode }> = ({ child
             timestampStr: String(d.data().timestampStr || ''),
           }))
         );
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        setSyncError(msg);
-        handleFirestoreError(err, OperationType.GET, wsPath);
-      } finally {
-        setLoadingData(false);
+    })();
+
+    inFlightLoadRef.current = { uid, promise: run };
+    try {
+      await run;
+    } finally {
+      if (inFlightLoadRef.current?.uid === uid) {
+        inFlightLoadRef.current = null;
       }
-    },
-    []
-  );
+      setLoadingData(false);
+    }
+  }, []);
 
   useEffect(() => {
     void testFirestoreConnection();
@@ -387,7 +399,11 @@ export const SarprasProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (firebaseUser && firebaseUser.emailVerified) {
         setStorageMode('cloud');
         localStorage.setItem(STORAGE_MODE_KEY, 'cloud');
-        void loadCloudWorkspace(firebaseUser);
+        void loadCloudWorkspace(firebaseUser).catch((err) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          setSyncError(msg);
+          setLoadingData(false);
+        });
       } else {
         setStorageMode('local');
         localStorage.setItem(STORAGE_MODE_KEY, 'local');
@@ -467,15 +483,25 @@ export const SarprasProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
   const signInWithGoogle = useCallback(async () => {
     setSyncError(null);
-    const cred = await signInWithPopup(auth, googleProvider);
-    if (cred.user) {
-      setStorageMode('cloud');
-      localStorage.setItem(STORAGE_MODE_KEY, 'cloud');
-      await loadCloudWorkspace(cred.user);
+    try {
+      await signInWithPopup(auth, googleProvider);
+      // onAuthStateChanged automatically detects the signed-in user and calls loadCloudWorkspace once.
+    } catch (err: unknown) {
+      const code = (err as { code?: string })?.code || '';
+      if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setSyncError('Proses masuk Google dibatalkan. Anda tetap dapat menggunakan Mode Lokal.');
+        return;
+      }
+      setSyncError(err instanceof Error ? err.message : 'Gagal masuk dengan akun Google.');
     }
-  }, [loadCloudWorkspace]);
+  }, []);
+
+  const clearSyncError = useCallback(() => {
+    setSyncError(null);
+  }, []);
 
   const enterLocalMode = useCallback(() => {
+    setSyncError(null);
     setStorageMode('local');
     localStorage.setItem(STORAGE_MODE_KEY, 'local');
     applySnapshot(readLocalSnapshot());
@@ -1417,6 +1443,7 @@ export const SarprasProvider: React.FC<{ children: React.ReactNode }> = ({ child
       notifications,
       signInWithGoogle,
       enterLocalMode,
+      clearSyncError,
       logout,
       refreshCloudData,
       seedDemoData,
@@ -1437,6 +1464,7 @@ export const SarprasProvider: React.FC<{ children: React.ReactNode }> = ({ child
       activities,
       assets,
       authReady,
+      clearSyncError,
       createLoan,
       deleteAsset,
       deleteLoan,
